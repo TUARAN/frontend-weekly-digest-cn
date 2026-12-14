@@ -3,27 +3,33 @@
  * 前端周看 · 周刊同步
  *
  * 数据源：Fresh Frontend Links / Frontend Weekly Digest (Medium RSS)
- * 生成：GitHub Models（GitHub Actions 自带 GITHUB_TOKEN，无需额外密钥）
+ * 生成：DeepSeek。标题和每条缩略简介都由模型根据目录写中文，不写空泛占位句。
  *
  * 默认只处理源站最新一期；设置 BACKFILL=true 时处理 RSS 中所有缺失期数。
+ * 设置 REWRITE_GENERIC=true 时，重写仓库里仍是占位简介的已有期数。
  */
 
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const README_PATH = resolve(ROOT, 'README.md');
 const WEEKLY_DIR = resolve(ROOT, 'weekly');
 const RSS_URL = process.env.WEEKLY_RSS_URL || 'https://medium.com/feed/@frontender-ua';
-const MODEL = process.env.WEEKLY_MODEL || 'openai/gpt-4o';
+const MODEL = process.env.WEEKLY_MODEL || 'deepseek-v4-flash';
+const DEEPSEEK_BASE_URL = (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '');
 const BACKFILL = process.env.BACKFILL === 'true';
+const REWRITE_GENERIC = process.env.REWRITE_GENERIC === 'true';
 const RSS_FILE = process.env.WEEKLY_RSS_FILE;
+export const GENERIC_BLURB = '一篇值得关注的前端技术文章。';
 
 const SECTION_MAP = new Map([
   ['web dev', '🧭 Web Dev'],
@@ -187,35 +193,105 @@ function buildEditorialInput(issue) {
 }
 
 function parseModelJson(content) {
-  const cleaned = content
+  const cleaned = String(content || '')
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  return JSON.parse(cleaned);
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (!match) throw new Error('DeepSeek 返回里没有 JSON');
+    return JSON.parse(match[0]);
+  }
 }
 
-async function generateEditorial(issue) {
-  const token = process.env.GITHUB_TOKEN;
-  if (!token) {
-    console.warn('未提供 GITHUB_TOKEN，使用不含 AI 翻译的安全降级模板');
-    return null;
+function hasCjk(value) {
+  return /\p{Script=Han}/u.test(String(value || ''));
+}
+
+const BLURB_BAN = /值得关注|值得一看|值得阅读|一篇文章|需查看原文/;
+
+export function editorialItemFailure(item) {
+  const title = String(item?.zhTitle || '').trim();
+  const description = String(item?.description || '').trim();
+  if (!title || !description) return '空标题或简介';
+  const banned = description.match(BLURB_BAN);
+  if (banned) return `简介含有「${banned[0]}」`;
+  if (description.length < 24 || description.length > 160) return `简介长度 ${description.length}`;
+  if (!hasCjk(description)) return '简介没有中文';
+  const englishWords = (title.match(/[A-Za-z]{2,}/g) || []).length;
+  if (!hasCjk(title) && englishWords > 4) return '标题仍是英文长句';
+  return '';
+}
+
+export function editorialItemOk(item) {
+  return editorialItemFailure(item) === '';
+}
+
+export function alignEditorial(issue, editorial) {
+  const source = issue.categories.flatMap((category) => category.items.map((item) => ({
+    section: category.section,
+    url: item.url,
+  })));
+  const items = Array.isArray(editorial?.items) ? editorial.items : [];
+  if (items.length !== source.length) return editorial;
+  return {
+    ...editorial,
+    items: items.map((item, index) => ({
+      ...item,
+      section: source[index].section,
+      url: source[index].url,
+    })),
+  };
+}
+
+export function editorialFailureReason(issue, editorial) {
+  const recommendation = String(editorial?.recommendation || '').trim();
+  const conclusion = String(editorial?.conclusion || '').trim();
+  if (!recommendation || !conclusion) return '缺少推荐语或结语';
+  if (/值得关注|方便按主题阅读|已经按主题整理完毕/.test(`${recommendation}\n${conclusion}`)) return '推荐语或结语仍是空话';
+  const urls = issue.categories.flatMap((category) => category.items.map((item) => item.url));
+  const got = new Map((editorial?.items || []).filter((item) => item?.url).map((item) => [item.url, item]));
+  if (got.size !== urls.length || urls.some((url) => !got.has(url))) {
+    const missing = urls.find((url) => !got.has(url));
+    return `条目对不上，模型 ${got.size} 条，原文 ${urls.length} 条，缺少 ${missing || '未知链接'}`;
   }
+  for (const url of urls) {
+    const reason = editorialItemFailure(got.get(url));
+    if (reason) return `${reason}：${url}`;
+  }
+  return '';
+}
+
+export function validateEditorial(issue, editorial) {
+  return editorialFailureReason(issue, editorial) === '';
+}
+
+function deepSeekKey() {
+  const apiKey = String(process.env.DEEPSEEK_API_KEY || '').trim();
+  return /^sk-[A-Za-z0-9]+$/.test(apiKey) ? apiKey : '';
+}
+
+async function requestEditorial(issue) {
+  const apiKey = deepSeekKey();
+  if (!apiKey) throw new Error('未提供可用的 DEEPSEEK_API_KEY');
 
   const system = [
     '你是一名中文前端技术周刊编辑。',
-    '写作要清楚、克制、实用：短段落、少用口号，不夸大，不捏造原文信息。',
-    '只根据输入的标题、分类和链接整理内容。',
-    '不得删除、增加或改变链接，不得声称阅读了链接正文。',
+    '只根据输入的标题、分类和链接来写，不得声称读过正文，不得编造标题里没有的数字、引语、结论或版本细节。',
+    '标题信息很少时，简介就停在标题已经说出的事实上。',
     '输出必须是严格 JSON，不要 Markdown 代码围栏。',
   ].join('\n');
 
   const user = JSON.stringify({
     task: [
-      `整理“前端周刊第 ${issue.issue} 期（${issue.dateText}）”。`,
-      '为每个英文标题提供简明准确的中文标题和一句中文推荐语。',
-      '写 2～3 段推荐语，总计 220～420 字。',
-      '写 1 段结语，总计 80～160 字。',
-      '推荐语和结语只能概括目录呈现的主题，不要虚构文章细节。',
+      `整理“前端周刊第 ${issue.issue} 期${issue.dateText ? `（${issue.dateText}）` : ''}”。`,
+      '每个条目给出中文标题 zhTitle 和一段缩略简介 description。',
+      'zhTitle：句子型英文标题译成中文，保留产品名、规范名和版本号。已经很短的专名可以保留。标题和简介都不换行，标题里不要出现方括号。',
+      'description：50到90个汉字，一句或两句，写清这篇文章在讲什么。不要每句都以「介绍」「探讨」「展示」开头。禁止「值得关注」「值得一看」「值得阅读」「一篇文章」「需查看原文」。',
+      'recommendation：2到3段，220到420字，只概括目录里真实出现的主题。',
+      'conclusion：1段，80到160字。',
       'items 必须与输入逐项对应，顺序、section、url 完全不变。',
     ],
     outputSchema: {
@@ -226,39 +302,52 @@ async function generateEditorial(issue) {
     source: buildEditorialInput(issue),
   });
 
-  try {
-    console.log(`调用 GitHub Models：${MODEL}`);
-    const response = await fetch('https://models.github.ai/inference/chat/completions', {
-      method: 'POST',
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        temperature: 0.35,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: user },
-        ],
-      }),
-      signal: AbortSignal.timeout(120_000),
-    });
+  console.log(`调用 DeepSeek：${MODEL}，第 ${issue.issue} 期 ${issue.categories.reduce((sum, category) => sum + category.items.length, 0)} 篇`);
+  const response = await fetch(`${DEEPSEEK_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: MODEL,
+      temperature: 0.3,
+      max_tokens: 8192,
+      response_format: { type: 'json_object' },
+      thinking: { type: 'disabled' },
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+    }),
+    signal: AbortSignal.timeout(120_000),
+  });
 
-    if (!response.ok) {
-      const detail = (await response.text()).slice(0, 500);
-      throw new Error(`GitHub Models 请求失败：HTTP ${response.status} ${detail}`);
-    }
-
-    const result = await response.json();
-    return parseModelJson(result.choices?.[0]?.message?.content || '');
-  } catch (error) {
-    console.warn(`GitHub Models 不可用，改用安全降级模板：${error.message}`);
-    return null;
+  if (!response.ok) {
+    const detail = (await response.text()).slice(0, 300);
+    throw new Error(`DeepSeek 请求失败：HTTP ${response.status} ${detail}`);
   }
+
+  const result = await response.json();
+  return parseModelJson(result.choices?.[0]?.message?.content || '');
+}
+
+async function generateEditorial(issue) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const editorial = alignEditorial(issue, await requestEditorial(issue));
+      const reason = editorialFailureReason(issue, editorial);
+      if (!reason) return editorial;
+      lastError = new Error(reason);
+      console.warn(`第 ${issue.issue} 期编辑稿未通过校验，第 ${attempt} 次：${reason}`);
+    } catch (error) {
+      lastError = error;
+      console.warn(`第 ${issue.issue} 期 DeepSeek 调用失败，第 ${attempt} 次：${error.message}`);
+    }
+  }
+  console.warn(`第 ${issue.issue} 期没有拿到可用编辑稿：${lastError?.message || '未知错误'}`);
+  return null;
 }
 
 function indexEditorialItems(editorial) {
@@ -269,18 +358,18 @@ function indexEditorialItems(editorial) {
   return map;
 }
 
-function buildMarkdown(issue, editorial) {
+export function buildMarkdown(issue, editorial) {
   const translated = indexEditorialItems(editorial);
-  const recommendation = editorial?.recommendation?.trim() ||
-    `本期收录了 ${issue.categories.reduce((sum, category) => sum + category.items.length, 0)} 篇前端相关文章，覆盖 Web 开发、CSS、JavaScript、框架与工程工具。以下目录保留原始链接，方便按主题阅读。`;
-  const conclusion = editorial?.conclusion?.trim() ||
-    '这一期的内容已经按主题整理完毕。建议先从与你当前项目最相关的分类开始，再把值得深入研究的文章加入阅读清单。';
+  const recommendation = editorial?.recommendation?.trim();
+  const conclusion = editorial?.conclusion?.trim();
+  if (!recommendation || !conclusion) throw new Error(`第 ${issue.issue} 期缺少推荐语或结语`);
 
   const sections = issue.categories.map(({ section, items }) => {
     const lines = items.map((item) => {
       const translatedItem = translated.get(item.url);
-      const title = translatedItem?.zhTitle?.trim() || item.title;
-      const description = translatedItem?.description?.trim() || '一篇值得关注的前端技术文章。';
+      const title = translatedItem?.zhTitle?.trim();
+      const description = translatedItem?.description?.trim();
+      if (!title || !description) throw new Error(`编辑稿缺少标题或简介：${item.url}`);
       return `* [${title}](${item.url})：${description}`;
     });
     return `### ${section}\n\n${lines.join('\n')}`;
@@ -374,16 +463,45 @@ function updateReadme(issue) {
   writeFileSync(README_PATH, readme);
 }
 
+function issueNeedsEditorial(issue) {
+  const target = issuePath(issue.issue);
+  if (!existsSync(target)) return true;
+  return readFileSync(target, 'utf8').includes(GENERIC_BLURB);
+}
+
+export function parseStoredIssue(markdown, issueNumber) {
+  const sourceMatch = markdown.match(/原刊：\[([^\]]+)\]\((https?:\/\/[^)]+)\)/);
+  if (!sourceMatch) throw new Error(`第 ${issueNumber} 期缺少原刊链接`);
+  const dateMatch = sourceMatch[1].match(/\(([^)]+)\)\s*$/);
+  const categories = [...markdown.matchAll(/^###\s+(.+?)\n([\s\S]*?)(?=^###\s+|^##\s+|(?![\s\S]))/gm)].map((match) => ({
+    section: match[1].trim(),
+    items: [...match[2].matchAll(/^\*\s+\[([^\]]+)\]\((https?:\/\/[^)]+)\)：.*$/gm)].map((item) => ({
+      title: item[1],
+      url: item[2],
+    })),
+  })).filter((category) => category.items.length);
+  if (!categories.length) throw new Error(`第 ${issueNumber} 期没有解析到目录`);
+  return {
+    issue: issueNumber,
+    sourceTitle: sourceMatch[1],
+    sourceUrl: sourceMatch[2],
+    dateText: dateMatch?.[1] || '',
+    categories,
+  };
+}
+
 async function syncIssue(issue) {
-  if (existsSync(issuePath(issue.issue))) {
+  const target = issuePath(issue.issue);
+  const existing = existsSync(target);
+  if (existing && !readFileSync(target, 'utf8').includes(GENERIC_BLURB)) {
     console.log(`跳过第 ${issue.issue} 期：文件已存在`);
     return false;
   }
 
-  console.log(`生成第 ${issue.issue} 期：${issue.dateText}`);
+  console.log(existing ? `重写第 ${issue.issue} 期的空简介` : `生成第 ${issue.issue} 期：${issue.dateText}`);
   const editorial = await generateEditorial(issue);
+  if (!editorial) throw new Error(`第 ${issue.issue} 期没有拿到 DeepSeek 编辑稿，未写入占位简介`);
   const markdown = buildMarkdown(issue, editorial);
-  const target = issuePath(issue.issue);
 
   mkdirSync(dirname(target), { recursive: true });
   writeFileSync(target, markdown);
@@ -392,15 +510,62 @@ async function syncIssue(issue) {
   return true;
 }
 
+async function rewriteGenericFiles() {
+  const files = readdirSync(WEEKLY_DIR, { recursive: true })
+    .map((file) => join(WEEKLY_DIR, String(file)))
+    .filter((file) => /前端周刊第\d+期\.md$/.test(file))
+    .sort();
+  let changed = 0;
+  let failed = 0;
+
+  for (const file of files) {
+    const markdown = readFileSync(file, 'utf8');
+    const issueNumber = Number(file.match(/第(\d+)期/)[1]);
+    const onlyIssue = Number(process.env.ONLY_ISSUE || 0);
+    const forceIssues = new Set(String(process.env.FORCE_ISSUES || '').split(',').map((item) => Number(item)).filter(Boolean));
+    if (onlyIssue && issueNumber !== onlyIssue) continue;
+    if (!markdown.includes(GENERIC_BLURB) && !forceIssues.has(issueNumber)) continue;
+    try {
+      const issue = parseStoredIssue(markdown, issueNumber);
+      const editorial = await generateEditorial(issue);
+      if (!editorial) throw new Error('没有拿到可用编辑稿');
+      writeFileSync(file, buildMarkdown(issue, editorial));
+      changed += 1;
+      console.log(`已重写第 ${issueNumber} 期`);
+    } catch (error) {
+      failed += 1;
+      console.warn(`第 ${issueNumber} 期未改：${error.message}`);
+    }
+  }
+
+  console.log(`重写完成：${changed} 期，失败 ${failed} 期`);
+  if (failed) process.exitCode = 1;
+}
+
+function isDirectExecution() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
+  if (REWRITE_GENERIC) {
+    await rewriteGenericFiles();
+    return;
+  }
+
   const rss = await fetchRss();
   const issues = parseRss(rss);
   if (issues.length === 0) throw new Error('RSS 中没有识别到 Frontend Weekly Digest');
 
-  const missing = issues.filter((issue) => !existsSync(issuePath(issue.issue)));
-  const selected = BACKFILL ? missing : missing.slice(-1);
+  const pending = issues.filter(issueNeedsEditorial);
+  const selected = BACKFILL ? pending : pending.slice(-1);
 
-  console.log(`RSS 含 ${issues.length} 期，缺失 ${missing.length} 期，本次处理 ${selected.length} 期`);
+  console.log(`RSS 含 ${issues.length} 期，待写 ${pending.length} 期，本次处理 ${selected.length} 期`);
   if (selected.length === 0) {
     console.log('没有新一期，正常结束');
     return;
@@ -409,7 +574,9 @@ async function main() {
   for (const issue of selected) await syncIssue(issue);
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+if (isDirectExecution()) {
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

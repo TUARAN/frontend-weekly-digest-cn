@@ -19,13 +19,12 @@ concurrency:
 
 permissions:
   contents: write
-  models: read
   id-token: write
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -41,7 +40,7 @@ jobs:
       - name: 同步周刊
         env:
           BACKFILL: ${{ inputs.backfill || 'false' }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: node scripts/weekly-sync.mjs
 
       - name: 提交并推送
